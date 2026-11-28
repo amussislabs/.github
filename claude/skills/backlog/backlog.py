@@ -24,8 +24,10 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 import unicodedata
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 ORG = "amussislabs"
@@ -34,13 +36,26 @@ ORDEM_STATUS = ["Backlog", "Pronto", "Em andamento", "Em revisão", "Concluído"
 
 
 # ---------------------------------------------------------------- gh
-def gh(*args: str, entrada: str | None = None) -> str:
-    resultado = subprocess.run(
-        ["gh", *args], capture_output=True, text=True, input=entrada, check=False
-    )
-    if resultado.returncode != 0:
-        sys.exit(f"erro no gh {' '.join(args[:3])}: {resultado.stderr.strip()}")
-    return resultado.stdout
+ERROS_TRANSITORIOS = ("502", "503", "504", "timeout", "Timeout", "connection reset")
+
+
+def gh(*args: str, entrada: str | None = None, tentativas: int = 4) -> str:
+    """Executa o gh; repete em erros transitórios da API (5xx, timeout)."""
+    for tentativa in range(1, tentativas + 1):
+        resultado = subprocess.run(  # noqa: S603 - argumentos montados pelo próprio script
+            ["gh", *args],  # noqa: S607 - gh no PATH é requisito da ferramenta
+            capture_output=True,
+            text=True,
+            input=entrada,
+            check=False,
+        )
+        if resultado.returncode == 0:
+            return resultado.stdout
+        transitorio = any(e in resultado.stderr for e in ERROS_TRANSITORIOS)
+        if not transitorio or tentativa == tentativas:
+            sys.exit(f"erro no gh {' '.join(args[:3])}: {resultado.stderr.strip()[:300]}")
+        time.sleep(2 * tentativa)
+    raise AssertionError("inalcançável")
 
 
 def gh_json(*args: str) -> Any:
@@ -54,20 +69,48 @@ def _normalizar(texto: str) -> str:
     return sem_acento.lower().strip()
 
 
-@lru_cache(maxsize=1)
-def projeto() -> tuple[int, str]:
+# IDs do projeto e dos campos mudam raramente: cache local evita gastar o limite da API
+# GraphQL (5.000 pontos/hora) a cada comando. Apague o arquivo para forçar a atualização.
+ARQUIVO_CACHE = Path.home() / ".cache" / "amussis-backlog" / "estrutura.json"
+VALIDADE_CACHE_S = 24 * 3600
+
+
+def _carregar_estrutura() -> dict[str, Any]:
+    try:
+        dados = json.loads(ARQUIVO_CACHE.read_text(encoding="utf-8"))
+        if time.time() - dados["gerado_em"] < VALIDADE_CACHE_S:
+            return dict(dados)
+    except (OSError, ValueError, KeyError):
+        pass
     projetos = gh_json("project", "list", "--owner", ORG, "--format", "json")["projects"]
-    for p in projetos:
-        if p["title"] == TITULO_PROJETO:
-            return int(p["number"]), str(p["id"])
-    sys.exit(f"projeto '{TITULO_PROJETO}' não encontrado em {ORG}")
+    alvo = next((p for p in projetos if p["title"] == TITULO_PROJETO), None)
+    if alvo is None:
+        sys.exit(f"projeto '{TITULO_PROJETO}' não encontrado em {ORG}")
+    lista = gh_json("project", "field-list", str(alvo["number"]), "--owner", ORG,
+                    "--format", "json")  # fmt: skip
+    dados = {
+        "gerado_em": time.time(),
+        "numero": int(alvo["number"]),
+        "id": str(alvo["id"]),
+        "campos": {c["name"]: c for c in lista["fields"]},
+    }
+    ARQUIVO_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    ARQUIVO_CACHE.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
+    return dados
 
 
 @lru_cache(maxsize=1)
+def _estrutura() -> dict[str, Any]:
+    return _carregar_estrutura()
+
+
+def projeto() -> tuple[int, str]:
+    dados = _estrutura()
+    return int(dados["numero"]), str(dados["id"])
+
+
 def campos() -> dict[str, dict[str, Any]]:
-    numero, _ = projeto()
-    lista = gh_json("project", "field-list", str(numero), "--owner", ORG, "--format", "json")
-    return {c["name"]: c for c in lista["fields"]}
+    return dict(_estrutura()["campos"])
 
 
 def _campo(nome_parcial: str) -> dict[str, Any]:
@@ -144,7 +187,11 @@ def _definir(id_item: str, nome_campo: str, valor: str) -> None:
 
 def _ordem_prioridade(item: dict[str, Any]) -> tuple[int, str, int]:
     prioridade = item["prioridade"] or "P9"
-    return (int(prioridade[1]) if prioridade[1:2].isdigit() else 9, item["repo"], item["numero"] or 0)
+    return (
+        int(prioridade[1]) if prioridade[1:2].isdigit() else 9,
+        item["repo"],
+        item["numero"] or 0,
+    )
 
 
 def _imprimir(lista: list[dict[str, Any]]) -> None:
@@ -153,7 +200,9 @@ def _imprimir(lista: list[dict[str, Any]]) -> None:
         return
     for i in lista:
         ref = f"{i['repo'].split('/')[-1]}#{i['numero']}"
-        print(f"{ref:<26} {i['status']:<13} {i['prioridade'][:2]:<3} {i['fase'][:2]:<3} {i['titulo']}")
+        print(
+            f"{ref:<26} {i['status']:<13} {i['prioridade'][:2]:<3} {i['fase'][:2]:<3} {i['titulo']}"
+        )
 
 
 # ---------------------------------------------------------------- comandos
@@ -200,8 +249,7 @@ def cmd_ver(a: argparse.Namespace) -> None:
 def cmd_criar(a: argparse.Namespace) -> None:
     corpo = a.corpo
     if a.corpo_arquivo:
-        with open(a.corpo_arquivo, encoding="utf-8") as arquivo:
-            corpo = arquivo.read()
+        corpo = Path(a.corpo_arquivo).read_text(encoding="utf-8")
     repo = _repo(a.repo)
     url = gh("issue", "create", "-R", repo, "--title", a.titulo, "--body", corpo or "").strip()
     numero = int(url.rstrip("/").split("/")[-1])
